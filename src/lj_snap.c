@@ -717,7 +717,13 @@ void lj_snap_replay(jit_State *J, GCtrace *T)
   J->base = J->slot + J->baseslot;
   J->maxslot = snap->nslots - J->baseslot;
   lj_snap_add(J);
-  if (pass23)  /* Need explicit GC step _after_ initial snapshot. */
+  /* Need an explicit GC step _after_ the initial snapshot when that snapshot
+  ** holds a ref computed in this trace (a replayed sunk allocation, or the
+  ** FORL decrement above). The implicit GC check at the head of a side trace
+  ** runs before such a ref is computed, so its exit would restore the slot
+  ** from a register or spill slot that has not been written yet.
+  */
+  if (pass23 || fordec)
     emitir_raw(IRTG(IR_GCSTEP, IRT_NIL), 0, 0);
 }
 

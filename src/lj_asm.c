@@ -2642,6 +2642,19 @@ void lj_asm_trace(jit_State *J, GCtrace *T)
     if (T->weak && !as->loopref && T->link == T->traceno && as->gcsteps == 0)
       as->gcsteps = 1;
     if (as->gcsteps > 0) {
+#ifdef LUA_USE_ASSERT
+      if (as->parent) {  /* The head check exits with snapshot #0. */
+	SnapShot *snap = &as->T->snap[0];
+	SnapEntry *map = &as->T->snapmap[snap->mapofs];
+	MSize n;
+	for (n = 0; n < snap->nent; n++) {
+	  IRRef ref = snap_ref(map[n]);
+	  lj_assertA(irref_isk(ref) || ref <= as->stopins,
+		     "head GC check: snapshot #0 refers to IR %04d, computed after it",
+		     (int)ref - REF_BIAS);
+	}
+      }
+#endif
       as->curins = as->T->snap[0].ref;
       asm_snap_prep(as);  /* The GC check is a guard. */
       /* The head of a root trace is at its start bytecode. So is the head

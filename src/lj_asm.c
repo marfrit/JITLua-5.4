@@ -1213,13 +1213,21 @@ static void asm_gc_check(ASMState *as, int loophead);
 static void asm_gcstep(ASMState *as, IRIns *ir)
 {
   IRIns *ira;
+  GCtrace *T = as->T;
   for (ira = IR(as->stopins+1); ira < ir; ira++)
     if ((ira->o == IR_TNEW || ira->o == IR_TDUP ||
 	 (LJ_HASFFI && (ira->o == IR_CNEW || ira->o == IR_CNEWI))) &&
 	ra_used(ira))
       as->gcsteps++;
+  /* This step replaces the implicit check at the head of the trace, so it
+  ** takes over the head check's duties: a weak trace that loops without a
+  ** LOOP instruction is always checked, and a side trace that forms a loop
+  ** clears dead weak slots there (loophead), as the head check would.
+  */
+  if (T->weak && !as->loopref && T->link == T->traceno && as->gcsteps == 0)
+    as->gcsteps = 1;
   if (as->gcsteps)
-    asm_gc_check(as, 0);
+    asm_gc_check(as, as->parent && T->linktype == LJ_TRLINK_LOOP);
   as->gcsteps = 0x80000000;  /* Prevent implicit GC check further up. */
 }
 

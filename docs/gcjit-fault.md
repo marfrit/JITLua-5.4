@@ -1,8 +1,8 @@
 # JIT + GC fault: reproduction, minimization, location
 
-Status: reproduced, minimized to `tests/repro/gcjit-min.lua`, narrowed to the
-JIT's widened/boxed `int64` table-array load under a running collector. **No fix
-is attempted here.** Evidence class for every number: `measured-here` — this
+Status: **fixed in 1.0.1** (root cause and fix: section 8, which supersedes the
+conclusions of sections 2, 5 and 7). Reproduced and minimized to
+`tests/repro/gcjit-min.lua`; regression test `tests/d54/gcjit_01_forl_side_gcstep.lua`. Evidence class for every number: `measured-here` — this
 tree at `main @ 44458812`, `make -j4`, one x86_64 box (Debian 13, kernel 6.12,
 4 cores) and one arm64 box (Ubuntu 24.04, kernel 7.0, 20 cores), fresh process per
 run, `timeout 60`.
@@ -519,7 +519,7 @@ mov eax,[rsp+0xc] ; add eax,-1 ; mov [rsp+0x8],eax  ; first write of 0010's slot
 ```
 On arm64, an exit print showed `[23]` = garbage, and the faulting index equals garbage + 1, which is FORL's increment.
 
-**Fix (34769041).** An explicit `GCSTEP` is emitted after the initial snapshot when `pass23 || fordec`. This is the mechanism that sunk-allocation replay already uses, and it replaces the head check for these traces.
+**Fix (34769041).** An explicit `GCSTEP` is emitted after the initial snapshot when `pass23 || fordec`. This is the mechanism that sunk-allocation replay already uses, and it replaces the head check for these traces. `asm_gcstep` now also takes over the head check's duties: a weak trace that loops without a LOOP instruction is always checked, and a side trace that forms a loop passes `loophead`, so dead weak slots are cleared there as before.
 
 **Guard (22090c5c).** Assert builds check that every ref in snapshot #0 of a side trace with a head GC check is a constant or lies at or below `stopins`. Without the fix, `tests/d54/gcjit_01_forl_side_gcstep.lua` aborts 5/5 with `head GC check: snapshot #0 refers to IR 0010, computed after it`. With the fix: 5/5 pass.
 
@@ -534,4 +534,4 @@ On arm64, an exit print showed `[23]` = garbage, and the faulting index equals g
 
 The results of the fixed build are identical under `-jon`, `-jon` with `setpause 0`, and `-joff`.
 
-**Open edge:** a weak side trace with a FORL decrement that links to itself now takes the explicit GCSTEP path, as pass23 traces already do. It therefore no longer gets the forced weak-trace head check. No test exercises that shape.
+**Former open edge, closed:** the weak self-linking side trace and the weak LOOP-linked side trace keep their head-check behaviour through `asm_gcstep` (see above). This applies to pass23 traces as well, which had the same gap before.

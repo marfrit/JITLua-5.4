@@ -315,3 +315,181 @@ interaction with the loop copy of the GC-step barrier in `lj_opt_fold.c` — the
 that already carried the "barrier CSEd across `LOOP`" bug recorded in
 `docs/adr-001b-boxed-i64.md`. Whether this fault is that bug's remaining sibling or
 a separate one is not established here; no fix is proposed beyond naming the area.
+
+## 7. Discrimination
+
+Four one-change experiments, plus control rows, to test the suspect named in
+`docs/adr-001b-boxed-i64.md:517-520` — a store that interns a new white box while
+the table is already black and no barrier runs, so the collector frees a box the
+table still holds. Evidence class for every row: **measured-here** — repository
+build of main @ 44458812 with the two repro commits (`make -j4`, the Makefile's own
+`CFLAGS`, `-DLUAJIT_NUMMODE=2`), `./src/luajit -jon tests/repro/gcjit-min.lua 4000`,
+default opt level, 200 fresh processes per row, `timeout 60` each; counts SIGSEGV
+(exit 139) and Lua errors (exit 1).
+
+Protocol: `tests/repro/gcjit-variants.sh` (committed next to this report as the
+driver of these rows) applies one change, rebuilds, runs its 200, reverts, and goes
+to the next change — so **all rows of one column run on one machine in one job**,
+and `BASE` is measured in the same job as the variants. x86_64 column: the x86_64 box.
+arm64 column: the arm64 box. `E0`, `E4`, `P0`, `P1`, `N1`, `N2`, `N3` change only a copy
+of the reproducer (a prelude line), never the tree; `E1`, `E2`, `E3` are one-change
+patches to the tree, applied, built, measured and reverted by the driver in the
+same job (the branch `gcjit-e3` carries E3 as a commit; the changes are recorded
+verbatim below, and the throwaway branches are deleted again).
+These rows supersede the interim counts noted earlier in this session, whose patch
+text was not recorded.
+
+| row | change | x86_64 fails/200 | arm64 fails/200 |
+|-----|--------|------------------|-----------------|
+| BASE | unchanged tree | 35, 36, 36 | 65, 79 |
+| E0 | GC stress: `collectgarbage("setpause", 0)` | **0**, 0 | **164**, 165 |
+| E4 | no side traces: `jit.opt.start("maxside=0")` | 8, 13, 15, 17 | 8, 10 |
+| P0 | E0 + E4 together | **0** | 28 |
+| P1 | GC pace only: `collectgarbage("setpause", 50)` | **0** | 160 |
+| N1 | GC pace only: `collectgarbage("setstepmul", 400)` | 5 | 70 |
+| N2 | allocation only: 1000 `tostring` before the loop | **0** | 76 |
+| N3 | GC pace only: `collectgarbage("setpause", 100)` | **0** | 166 |
+| E1 | `lj_i64_tvstore` marks every box it stores | 37, 45 | 77 |
+| E2 | no write barrier is ever CSEd or eliminated | 85, 90 | 88 |
+| E3 | an interned box is never freed | **0**, 0 | 69, 77 |
+| E3p | E3 + `collectgarbage("setpause", 50)` | **0** | 166 |
+
+The three tree changes, verbatim:
+
+```
+--- a/src/lj_i64.c   (E1: src/lj_i64.c:285 lj_i64_tvstore)
++++ b/src/lj_i64.c
+@@ -291,7 +291,15 @@
+     setint47V(o, v);
+ #endif
+   } else {
+-    setudataV(L, o, lj_i64_box(L, v));
++    {
++      GCudata *ud = lj_i64_box(L, v);
++      setudataV(L, o, ud);
++      /* EXPERIMENT E1 (discrimination, not a fix): an int64 store always
++      ** interns a white box, so let every such store mark it exactly as a
++      ** write barrier for it would -- the store helpers have no owner
++      ** pointer, so the equivalent is to mark the box itself. */
++      obj2gco(ud)->gch.marked = (uint8_t)(curwhite(G(L)) | LJ_GC_BLACK);
++    }
+   }
+ }
+```
+
+E1 is the store-barrier probe. The repository's write barriers for a table store
+are `lj_gc_barrierback` (`src/lj_gc.h:94`) behind `lj_gc_objbarriert` /
+`lj_gc_barriert` (`src/lj_gc.h:110-114`), and they need the owning table;
+`lj_i64_tvstore(lua_State *L, TValue *o, int64_t v)` gets only the slot, so the
+barrier cannot be called there. What a barrier would accomplish for the stored
+value is that the value is no longer in the dead white, and that is what E1 does to
+the interned box, on every box store, including a box re-found in the hash.
+
+```
+--- a/src/lj_opt_fold.c   (E2: src/lj_opt_fold.c:163)
++++ b/src/lj_opt_fold.c
+@@ -160,13 +160,9 @@
+ ** GC steps can only happen at the head of a trace and at LOOP.
+ ** And the GC is only driven forward if there's at least one allocation.
+ */
+-#define gcstep_barrier(J, ref) \
+-  ((ref) < J->chain[IR_LOOP] && \
+-   (J->chain[IR_SNEW] || J->chain[IR_XSNEW] || \
+-    J->chain[IR_TNEW] || J->chain[IR_TDUP] || \
+-    J->chain[IR_CNEW] || J->chain[IR_CNEWI] || \
+-    J->chain[IR_BUFSTR] || J->chain[IR_TOSTR] || J->chain[IR_CALLA] || \
+-    gcstep_i64store(J)))
++/* EXPERIMENT E2 (discrimination, not a fix): a GC step is always in the
++** way, so a write barrier is never CSEd across it and never eliminated. */
++#define gcstep_barrier(J, ref) 1
+```
+
+E2 is the fold-side probe: `gcstep_barrier` is consulted at exactly two places,
+`merge_uref` (`src/lj_opt_fold.c:2198`) and `barrier_tab` (`:2489`, the
+`LJFOLD(TBAR any)` / `LJFOLD(OBAR any any)` rule that decides whether a write
+barrier may be CSEd or must be re-emitted). Forcing it to 1 makes every `TBAR`
+re-emitted, so no `TBAR` can be shared across `LOOP` — the exact shape of the
+bug that `gcstep_i64store` (`src/lj_opt_fold.c:176`) was added to fix.
+
+```
+--- a/src/lj_gc.c   (E3: src/lj_gc.c:849, inside gc_sweep at :841)
++++ b/src/lj_gc.c
+@@ -846,7 +846,11 @@
+   while ((o = gcref(*p)) != NULL && lim-- > 0) {
+     if (o->gch.gct == ~LJ_TTHREAD)  /* Need to sweep open upvalues, too. */
+       gc_fullsweep(g, &gco2th(o)->openupval);
+-    if (((o->gch.marked ^ LJ_GC_WHITES) & ow)) {  /* Black or current white? */
++    /* EXPERIMENT E3 (discrimination, not a fix): an interned int64 box is
++    ** never freed -- it stays on the alive side of every sweep.
++    */
++    if (((o->gch.marked ^ LJ_GC_WHITES) & ow) ||
++	(o->gch.gct == ~LJ_TUDATA && gco2ud(o)->udtype == UDTYPE_I64BOX)) {
+       lj_assertG(!isdead(g, o) || (o->gch.marked & LJ_GC_FIXED),
+ 		 "sweep of undead object");
+       makewhite(g, o);  /* Value is alive, change to the current white. */
+```
+
+E3 is the box-lifetime probe: it keeps a `UDTYPE_I64BOX` on the alive side of
+`gc_sweep`, which is the one place a dead box leaves the intern hash
+(`lj_i64_remove`, `src/lj_gc.c:861-863`) and is freed (`gc_freefunc`, `:864`).
+
+E3's patch was checked to be *active* on both architectures, not merely compiled
+in (`tests/repro/gcjit-boxlife.sh`: 200000 boxed values in a table, the table
+dropped, two full collections; `collectgarbage("count")` in KB before / peak / after):
+
+| build | x86_64 | arm64 |
+|-------|--------|-------|
+| BASE | 42 / 17124 / 4139 | 42 / 17124 / 4139 |
+| E3 | 42 / 17127 / 15079 | 42 / 17127 / 15079 |
+
+The +11 MB retained under E3 is the 200000 boxes (`sizeof(GCudata) + 8` each) that
+BASE frees. Note that the probe values must be outside the inline 47-bit range to
+box at all (`i47_fits` in `lj_i64_tvstore`): a first version of the probe using
+`1 << 45` boxed nothing and read identically on both builds.
+
+### What the rows say
+
+**The x86_64 column does not discriminate, and that is itself the finding.** On
+that box a rate of ~35/200 is destroyed by `collectgarbage("setpause", 100)`, by
+`setpause 50`, and by 1000 `tostring` calls before the loop that touch nothing else
+(N2, N3, P1: 0/200). Any perturbation of the schedule between the loop trace and
+the collector's steps moves the fault out of the window, so E0's and E3's 0/200 on
+x86_64 carry no weight on their own; the informative x86_64 rows are E1 (does not
+remove it), E2 (does not remove it, raises it) and E4 (still faults).
+
+**The arm64 column does discriminate.** There the same neutral perturbations leave
+the rate where it is (N1 70, N2 76 against BASE 65) or raise it when the collector
+steps more often (pause 100, 50, 0: 166, 160, 164 against BASE 65 — a factor of
+2.5). A row that goes clean on arm64 means something.
+
+With that:
+
+- **Not the fold rule.** E2 re-emits every `TBAR` instead of CSEing it and the rate
+  goes *up* (arm64 88/200, x86_64 85-90/200). The `barrier_tab` / `gcstep_barrier`
+  rule that owns the "barrier CSEd across `LOOP`" shape is not the culprit here.
+- **Not a missing store-side barrier for the box.** E1 marks every box exactly as a
+  write barrier for it would, at every box store, and the rate is unchanged (arm64
+  77/200 against BASE 65; x86_64 37-45/200 against 35).
+- **Not a freed box — on arm64, where the measurement holds.** E3, verified active,
+  leaves the rate at 69 and 77 of 200 against BASE 65, and at a faster collector
+  pace (`setpause 50`) at 166 of 200 against 160 with the patch off. No box is ever freed in that build — not by the sweep, not
+  through the intern hash — and the fault is untouched. The pointer a compiled
+  trace decodes into garbage therefore names an object that is still alive.
+- **Side traces are not required.** E4 keeps 8-17 of 200 on x86_64 and 8-10 of 200
+  on arm64, and P0 (arm64: 28/200) keeps it with GC stress and no side traces at
+  once. Trace 10 in §5 is a side trace, but the fault does not need them.
+
+So the class named in `docs/adr-001b-boxed-i64.md:517-520` — a box interned by a
+store whose write barrier was CSEd away, freed under a live table — is **excluded on
+arm64** by E1, E2 and E3 together, and is not established on x86_64 because that
+column is knife-edge. What survives all of it, and is the only thing in this
+section that every row set agrees on, is §6's statement: a collector step inside a
+trace that loads and stores widened/boxed `int64` values through a table's array
+part, with the rate on arm64 rising with the number of steps. The area to look at
+is narrower than §6 left it: the compiled `i64` load path across a GC step —
+`i64 ALOAD` with `asm_i64decode` (`src/lj_asm_x64.h:1823`, `src/lj_asm_arm64.h:1257`)
+and the re-materialisation of a boxed value from a snapshot — rather than the
+lifetime of the interned box or the barrier fold rule. Not tried here, and therefore
+not excluded: that the slot address itself goes stale (a table whose array part is
+reallocated while a compiled load holds the old address), which is the other
+possibility E3's arm64 row leaves open. No fix is proposed.

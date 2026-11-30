@@ -7,6 +7,19 @@ target x86_64 (GC64) and arm64.
 
 ## Language and VM
 
+- JIT (1.0.1): a side trace that started at the FORL exit of an integer loop
+  emitted the FORL decrement before its initial snapshot, and the implicit GC
+  check at the trace head exited with that snapshot. The exit restored the
+  loop index from a spill slot that had not been written yet, so the
+  interpreter continued with a garbage index: SIGSEGV on a hoisted array
+  load, or a nil read (`attempt to perform arithmetic on a nil value`).
+  Loops that keep integers outside the inline range in tables trigger it,
+  because their int64 stores count as allocations and give the trace a head
+  GC check (sha256 over 64-bit words: about 17 of 100 runs crashed). The side
+  trace now takes an explicit GC step after the snapshot, as replayed sunk
+  allocations already did (`lj_snap_replay`), and assert builds check that
+  a head GC check never exits with a ref computed after it.
+  `tests/d54/gcjit_01_forl_side_gcstep.lua`, `docs/gcjit-fault.md`.
 - JIT, arm64: `asm_fload` allocated a GPR for a number FLOAD (the NEG/ABS
   mask in the GG_State) but emitted an FPR load, so it wrote an FPR that was
   never allocated. arm64 NEG/ABS do not read the mask, so the load is dead and

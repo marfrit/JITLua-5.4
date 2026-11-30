@@ -534,4 +534,4 @@ On arm64, an exit print showed `[23]` = garbage, and the faulting index equals g
 
 The results of the fixed build are identical under `-jon`, `-jon` with `setpause 0`, and `-joff`.
 
-**Former open edge, closed:** the weak self-linking side trace and the weak LOOP-linked side trace keep their head-check behaviour through `asm_gcstep` (see above). This applies to pass23 traces as well, which had the same gap before.
+**Former open edge, closed:** the weak self-linking side trace and the weak LOOP-linked side trace keep their head-check behaviour through `asm_gcstep` (see above). This is defensive: a trace with an explicit GCSTEP starts from a non-empty parent snapshot, so it cannot link to itself or form a LOOP today, and neither branch is reachable.

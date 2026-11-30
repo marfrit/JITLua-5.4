@@ -1,5 +1,5 @@
 #!/bin/sh
-# Temporary discrimination driver (step 6; not part of the tree, not committed).
+# Temporary discrimination driver (step 6 of docs/gcjit-fault.md; kept for traceability. It patches src/ in a scratch copy and writes to /tmp: run it in a throwaway checkout, never in a working tree).
 # Runs every variant on ONE box in ONE job, so all numbers of one column share a
 # machine, a build and a round. Each variant: N runs of
 # tests/repro/gcjit-min.lua $REPS under -jon, `timeout 60` each.

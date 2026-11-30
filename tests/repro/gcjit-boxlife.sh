@@ -1,5 +1,5 @@
 #!/bin/sh
-# Temporary sanity probe for experiment E3 (not part of the tree).
+# Sanity probe for experiment E3 (step 6 of docs/gcjit-fault.md; kept for traceability). It patches src/: run it in a throwaway checkout.
 # Question: is the E3 patch (never free an interned int64 box) actually active on
 # this build? A box-holding table is dropped and collected; if the boxes are
 # freed, the heap returns to its old size; if they are kept, it does not.

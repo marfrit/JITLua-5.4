@@ -493,3 +493,45 @@ lifetime of the interned box or the barrier fold rule. Not tried here, and there
 not excluded: that the slot address itself goes stale (a table whose array part is
 reallocated while a compiled load holds the old address), which is the other
 possibility E3's arm64 row leaves open. No fix is proposed.
+
+## 8. Root cause and fix (supersedes the conclusions of §2, §5 and §7)
+
+**Corrections:**
+- The slot that reads back nil under `-O2` is `K[t]`, not `w[]` (§2, §3a).
+- The cause is neither the i64 load path, nor stale slot addresses (§5, §7), nor the barrier fold rule or box lifetime (already excluded in §7).
+
+**Cause.** A side trace that starts at an integer FORL exit replays the parent snapshot in `lj_snap_replay` (`src/lj_snap.c`). With `fordec` set, it emits the FORL decrement (`J->slot[s] = IR_SUB(index, step)`) and only then records its initial snapshot with `lj_snap_add`. The assembler then emits the implicit GC check at the trace head (`src/lj_asm.c`, `if (as->gcsteps > 0)`) before every instruction above `stopins`, so before that SUB.
+- `gcsteps` is above zero because the trace stores int64 slots through `CALLS lj_i64_tvstore`, which counts as an allocation.
+- When `lj_gc_step_jit` asks for an exit (atomic or finalize phase), exit 0 restores the hidden FORL index from the SUB's spill slot. That slot has not been written yet, so the interpreter resumes FORL with a garbage index.
+- The re-entered root trace has hoisted the `K[t]` bounds check, so the array load faults. Under `-O2` / `-O-abc` the check is real, the trace exits, and `K[t]` reads nil.
+- With `collectgarbage("stop")` the GC check never asks for an exit, so the fault never shows.
+- The fault came in with 67f60aa6 (2026-11-21) and is in v1.0.0.
+
+Evidence, x86_64, side trace 2/3:
+```
+0009 [c]      int SLOAD  #23   PI
+0010 [8]      int ADD    0009  -1
+....              SNAP   #0   [ … 0008 0010 ---- +1 ]
+…
+call ->lj_gc_step_jit ; test eax,eax ; jnz ->0      ; SNAP #0 restores slot #23 from [rsp+0x8]
+…
+mov eax,[rsp+0xc] ; add eax,-1 ; mov [rsp+0x8],eax  ; first write of 0010's slot
+```
+On arm64, an exit print showed `[23]` = garbage, and the faulting index equals garbage + 1, which is FORL's increment.
+
+**Fix (34769041).** An explicit `GCSTEP` is emitted after the initial snapshot when `pass23 || fordec`. This is the mechanism that sunk-allocation replay already uses, and it replaces the head check for these traces.
+
+**Guard (22090c5c).** Assert builds check that every ref in snapshot #0 of a side trace with a head GC check is a constant or lies at or below `stopins`. Without the fix, `tests/d54/gcjit_01_forl_side_gcstep.lua` aborts 5/5 with `head GC check: snapshot #0 refers to IR 0010, computed after it`. With the fix: 5/5 pass.
+
+**Measured** (200 fresh runs per row, `gcjit-min.lua 4000`, BASE and FIX in one job):
+
+| row | x86_64 | arm64 |
+|---|---|---|
+| BASE default | 35 segv | 82 segv |
+| BASE `setpause 0` | – | 168 segv |
+| BASE `-O2` | 75 nil-field errors | 0 |
+| FIX, all three rows | 0 | 0 |
+
+The results of the fixed build are identical under `-jon`, `-jon` with `setpause 0`, and `-joff`.
+
+**Open edge:** a weak side trace with a FORL decrement that links to itself now takes the explicit GCSTEP path, as pass23 traces already do. It therefore no longer gets the forced weak-trace head check. No test exercises that shape.
